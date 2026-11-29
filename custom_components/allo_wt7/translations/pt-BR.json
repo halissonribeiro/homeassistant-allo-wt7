@@ -66,6 +66,11 @@
       "door_speaker": {
         "name": "Alto-falante da porta"
       }
+    },
+    "button": {
+      "stop_live_video": {
+        "name": "Encerrar vídeo ao vivo"
+      }
     }
   }
 }

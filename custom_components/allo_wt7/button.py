@@ -35,8 +35,9 @@ async def async_setup_entry(
     coordinator: AlloWT7Coordinator = entry.runtime_data
 
     door1_name = entry.data.get(CONF_DOOR1_NAME, DEFAULT_DOOR1_NAME)
-    entities: list[AlloWT7DoorButton] = [
-        AlloWT7DoorButton(coordinator, entry, lock_number=1, name=door1_name)
+    entities: list[ButtonEntity] = [
+        AlloWT7DoorButton(coordinator, entry, lock_number=1, name=door1_name),
+        AlloWT7StopVideoButton(coordinator, entry),
     ]
     if entry.data.get(CONF_DOOR2_ENABLED, True):
         door2_name = entry.data.get(CONF_DOOR2_NAME, DEFAULT_DOOR2_NAME)
@@ -77,3 +78,24 @@ class AlloWT7DoorButton(AlloWT7Entity, ButtonEntity):
         """Fire one open-door pulse."""
         _LOGGER.debug("Pressing button for lock_number=%d", self._lock_number)
         await self._coordinator.async_open_door(self._lock_number)
+
+
+class AlloWT7StopVideoButton(AlloWT7Entity, ButtonEntity):
+    """End every live-video viewer and return the camera to idle.
+
+    Home Assistant is not told when a viewer closes the video window (and
+    WebKit keeps MJPEG connections open), so this gives a manual or
+    automation-driven way to release the monitor session.
+    """
+
+    _attr_translation_key = "stop_live_video"
+    _attr_icon = "mdi:video-off"
+
+    def __init__(self, coordinator: AlloWT7Coordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator, entry)
+        self._attr_unique_id = f"{self._device_key}_stop_live_video"
+
+    async def async_press(self) -> None:
+        camera = getattr(self._coordinator, "live_camera", None)
+        if camera is not None:
+            await camera.async_stop_live_video()
