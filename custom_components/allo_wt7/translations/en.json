@@ -66,6 +66,11 @@
       "door_speaker": {
         "name": "Door speaker"
       }
+    },
+    "button": {
+      "stop_live_video": {
+        "name": "Stop live video"
+      }
     }
   }
 }

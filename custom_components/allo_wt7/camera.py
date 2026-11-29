@@ -186,6 +186,8 @@ class AlloWT7LiveCamera(AlloWT7Entity, Camera):
     async def async_added_to_hass(self) -> None:
         """Load the cached H.264 parameters so players start immediately."""
         await super().async_added_to_hass()
+        # Let the "stop live video" button reach this entity.
+        self._coordinator.live_camera = self
         self._params_store = Store(
             self.hass, 1, f"allo_wt7.{self._entry.entry_id}.video"
         )
@@ -272,6 +274,17 @@ class AlloWT7LiveCamera(AlloWT7Entity, Camera):
         self._live_viewers = max(0, count)
         if self.hass is not None and self.entity_id:
             self.async_write_ha_state()
+
+    async def async_stop_live_video(self) -> None:
+        """Drop every viewer (MJPEG, RTSP, WebRTC) and go idle now."""
+        self._webrtc_sessions.clear()
+        self._cancel_release()
+        # MJPEG handlers end on an error item; RTSP clients are disconnected.
+        self._publish_error(HomeAssistantError("Live video stopped"))
+        self._rtsp.close_clients(lambda _agent: True)
+        await self._hub.async_stop()
+        self._live_viewers = 0
+        self._live_state_changed()
 
     async def async_will_remove_from_hass(self) -> None:
         """Stop the shared decoder when this config entry unloads."""

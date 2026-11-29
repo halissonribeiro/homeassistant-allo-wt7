@@ -70,7 +70,7 @@ async def test_setup_creates_entities(hass: HomeAssistant, mock_fetch_oac) -> No
     await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.LOADED
     assert hass.services.has_service(DOMAIN, "open_door")
-    assert len(hass.states.async_entity_ids("button")) == 2
+    assert len(hass.states.async_entity_ids("button")) == 3
     assert len(hass.states.async_entity_ids("event")) == 1
     assert len(hass.states.async_entity_ids("binary_sensor")) == 1
     # The camera entity must finish being added (regression: Camera.__init__
