@@ -13,6 +13,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.storage import Store
 
 from .coordinator import AlloWT7Coordinator
 from .entity import AlloWT7Entity
@@ -90,7 +91,9 @@ class AlloWT7LiveCamera(AlloWT7Entity, Camera):
             coordinator.async_video_frames,
             self._create_hub_task,
             self._live_state_changed,
+            on_params=self._save_params,
         )
+        self._params_store: Store | None = None
         self._rtsp = RtspServer(self._hub)
         self._rtsp_lock = asyncio.Lock()
 
@@ -174,6 +177,28 @@ class AlloWT7LiveCamera(AlloWT7Entity, Camera):
             if self._rtsp.url is None:
                 await self._rtsp.start()
         return self._rtsp.url
+
+    async def async_added_to_hass(self) -> None:
+        """Load the cached H.264 parameters so players start immediately."""
+        await super().async_added_to_hass()
+        self._params_store = Store(
+            self.hass, 1, f"allo_wt7.{self._entry.entry_id}.video"
+        )
+        try:
+            data = await self._params_store.async_load()
+            if data and data.get("sps") and data.get("pps"):
+                self._hub.set_params(
+                    bytes.fromhex(data["sps"]), bytes.fromhex(data["pps"])
+                )
+        except Exception:  # noqa: BLE001 - a bad cache only costs start time
+            _LOGGER.debug("Ignoring unreadable Allo wT7 video cache")
+
+    @callback
+    def _save_params(self, sps: bytes, pps: bytes) -> None:
+        if self._params_store is not None:
+            self._params_store.async_delay_save(
+                lambda: {"sps": sps.hex(), "pps": pps.hex()}, 1
+            )
 
     def _create_hub_task(self, coro) -> asyncio.Task[None]:
         return self.hass.async_create_background_task(
