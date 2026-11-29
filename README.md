@@ -180,11 +180,20 @@ and checks that fingerprint *before* sending the OAC.
    enables the **Live video** camera entity; use it in a Picture Entity or
    Camera card.
 
-The stream key is fetched on demand and held **only in memory** — never written
-to `.storage`, logs, or diagnostics. Frames are converted from H.264 to MJPEG
-for the Home Assistant camera proxy. This path is experimental and has not yet
-been validated end to end on hardware; audio, snapshots and HLS recording are
-unsupported, and other firmware variants have not been tested. If the monitor's
+The stream key is fetched on demand and held **only in memory**. It is never
+written to `.storage`, logs, or diagnostics.
+
+Since 0.9.0 the camera uses Home Assistant's **native streaming**. The
+integration serves the monitor's H.264 on a private RTSP URL bound to
+`127.0.0.1` (random port and path, not reachable from the network). Home
+Assistant plays it through go2rtc (WebRTC, built into Home Assistant OS) or
+HLS, without transcoding. One QUII session with the monitor is shared by all
+players and snapshots. It opens when someone starts watching and closes a
+couple of seconds after the last player leaves, so the camera state shows
+**Streaming** only while the video is really open. With HLS (no go2rtc), Home
+Assistant keeps the stream for about 30 s after the player closes.
+
+Audio and other firmware variants have not been tested. If the monitor's
 certificate changes after a firmware reset, update the fingerprint option.
 
 ## Why `button` and not `lock`?
