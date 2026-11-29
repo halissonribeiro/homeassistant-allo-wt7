@@ -15,6 +15,7 @@ def _camera(fingerprint_configured: bool = True) -> AlloWT7LiveCamera:
     coordinator = SimpleNamespace(
         video_tls_fingerprint_configured=fingerprint_configured,
         device_info=None,
+        async_video_frames=None,
     )
     entry = SimpleNamespace(unique_id="umid1", entry_id="e1")
     return AlloWT7LiveCamera(coordinator, entry, "/usr/bin/ffmpeg")
@@ -195,3 +196,23 @@ async def test_stream_end_error_closes_viewer(monkeypatch) -> None:
     await asyncio.wait_for(task, timeout=1)
 
     assert cam.is_streaming is False
+
+
+async def test_native_stream_source_and_state(socket_enabled) -> None:
+    from homeassistant.components.camera import CameraEntityFeature
+
+    cam = _camera()
+    assert cam.supported_features & CameraEntityFeature.STREAM
+    url = await cam.stream_source()
+    assert url is not None and url.startswith("rtsp://127.0.0.1:")
+    assert await cam.stream_source() == url  # started once, stable
+    # A player on the RTSP feed is what makes the camera "streaming".
+    cam._hub._consumers[1] = type("C", (), {"live": True})()
+    assert cam.is_streaming is True
+    cam._hub._consumers.clear()
+    assert cam.is_streaming is False
+    await cam._rtsp.stop()
+
+
+async def test_stream_source_needs_fingerprint() -> None:
+    assert await _camera(fingerprint_configured=False).stream_source() is None

@@ -7,7 +7,7 @@ import logging
 import time
 
 from aiohttp import web
-from homeassistant.components.camera import Camera
+from homeassistant.components.camera import Camera, CameraEntityFeature
 from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -16,6 +16,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import AlloWT7Coordinator
 from .entity import AlloWT7Entity
+from .live import RtspServer, VideoHub
 from .quii import QuIIStreamError
 
 _LOGGER = logging.getLogger(__name__)
@@ -46,6 +47,10 @@ class AlloWT7LiveCamera(AlloWT7Entity, Camera):
     _attr_frame_interval = 0.2
     _attr_icon = "mdi:video"
     _attr_translation_key = "live_video"
+    # Native streaming (WebRTC via go2rtc, or HLS) from a local RTSP feed:
+    # the player closes its connection reliably when the viewer goes away,
+    # unlike an MJPEG image in WebKit (Safari, the macOS/iOS apps).
+    _attr_supported_features = CameraEntityFeature.STREAM
 
     def __init__(
         self,
@@ -69,6 +74,14 @@ class AlloWT7LiveCamera(AlloWT7Entity, Camera):
         # entity's "streaming" state is accurate and flips back to idle when
         # the last live viewer closes.
         self._live_viewers = 0
+        # One monitor session shared by RTSP clients and the JPEG decoder.
+        self._hub = VideoHub(
+            coordinator.async_video_frames,
+            self._create_hub_task,
+            self._live_state_changed,
+        )
+        self._rtsp = RtspServer(self._hub)
+        self._rtsp_lock = asyncio.Lock()
 
     @property
     def available(self) -> bool:
@@ -77,8 +90,26 @@ class AlloWT7LiveCamera(AlloWT7Entity, Camera):
 
     @property
     def is_streaming(self) -> bool:
-        """Report the camera as streaming while a live viewer is connected."""
-        return self._live_viewers > 0
+        """Report streaming while a player (RTSP or MJPEG) is connected."""
+        return self._live_viewers > 0 or self._hub.live_count > 0
+
+    async def stream_source(self) -> str | None:
+        """Local RTSP URL that Home Assistant's stream/go2rtc consume."""
+        if not self._coordinator.video_tls_fingerprint_configured:
+            return None
+        async with self._rtsp_lock:
+            if self._rtsp.url is None:
+                await self._rtsp.start()
+        return self._rtsp.url
+
+    def _create_hub_task(self, coro) -> asyncio.Task[None]:
+        return self.hass.async_create_background_task(
+            coro, name=f"allo_wt7_video_{self._entry.entry_id}"
+        )
+
+    def _live_state_changed(self) -> None:
+        if self.hass is not None and self.entity_id:
+            self.async_write_ha_state()
 
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
@@ -142,6 +173,8 @@ class AlloWT7LiveCamera(AlloWT7Entity, Camera):
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        await self._rtsp.stop()
+        await self._hub.async_stop()
         await super().async_will_remove_from_hass()
 
     async def _subscribe(self) -> asyncio.Queue[bytes | Exception]:
@@ -267,10 +300,29 @@ class AlloWT7LiveCamera(AlloWT7Entity, Camera):
                     await process.wait()
 
     async def _feed_video(self, ffmpeg_input: asyncio.StreamWriter) -> None:
-        """Pass complete H.264 frames from QUII into FFmpeg stdin."""
-        async for frame in self._coordinator.async_video_frames():
-            ffmpeg_input.write(frame)
-            await ffmpeg_input.drain()
+        """Pass complete H.264 frames from the shared session into FFmpeg."""
+        queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=300)
+        ended: list[Exception | None] = []
+
+        def on_frame(frame: bytes, _nals: list[bytes], _ts_ms: int) -> None:
+            if not queue.full():
+                queue.put_nowait(frame)
+
+        def on_end(error: Exception | None) -> None:
+            ended.append(error)
+            if queue.full():
+                queue.get_nowait()
+            queue.put_nowait(None)
+
+        cid = self._hub.add_consumer(on_frame, on_end, live=False)
+        try:
+            while (frame := await queue.get()) is not None:
+                ffmpeg_input.write(frame)
+                await ffmpeg_input.drain()
+        finally:
+            self._hub.remove_consumer(cid)
+        if ended and ended[0] is not None:
+            raise ended[0]
 
     async def _read_jpegs(self, ffmpeg_output: asyncio.StreamReader) -> None:
         """Split FFmpeg's image2pipe output into complete JPEG frames."""
