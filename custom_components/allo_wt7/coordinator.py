@@ -15,6 +15,7 @@ config entry id so multiple monitors do not trigger each other's automations.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from collections.abc import AsyncIterator
@@ -42,7 +43,8 @@ from .client import (
     SystemInfo,
     generate_client_id,
 )
-from .quii import QuIIAuthenticationError, QuIIStreamClient
+from .quii import QuIIAuthenticationError, QuIIStreamClient, QuIIStreamError
+from .talk import QuIITalkClient
 from .const import (
     CONF_DEVICE_TLS_SHA256,
     CONF_DOORBELL_ENABLED,
@@ -128,6 +130,10 @@ LAN_FAILURES_BEFORE_UNREACHABLE = 3
 # Model / firmware rarely change; re-read them over the LAN this often.
 SYSTEM_INFO_REFRESH = timedelta(hours=12)
 
+# Talkback: wait this long for the live video session to deliver a frame
+# before starting to talk (the monitor ignores talk audio without video).
+TALK_VIDEO_WARMUP_S = 5.0
+
 
 class AlloWT7Coordinator:
     """Owns the OAC cache, exposes open_door() and doorbell ring detection.
@@ -151,6 +157,8 @@ class AlloWT7Coordinator:
         # logged or exposed in diagnostics.
         self._stream_key: str | None = None
         self._stream_key_lock = asyncio.Lock()
+        # One talkback at a time; a second announcement waits its turn.
+        self._talk_lock = asyncio.Lock()
         self.device_info: DeviceInfo | None = None
         # Serializes cloud fetches so the doorbell loop and a door press that
         # both find the OAC expired trigger one login, not two.
@@ -272,6 +280,39 @@ class AlloWT7Coordinator:
                 if attempt:
                     raise
                 _LOGGER.warning("QUII rejected video credentials; refreshing once")
+
+    async def async_play_alaw(self, alaw: bytes) -> None:
+        """Play 8 kHz G.711 A-law audio on the door speaker.
+
+        The monitor only plays talk audio while a live video session is open
+        (as the Allo Plus app does), so a private video session is held open
+        for the whole announcement and its frames are discarded.
+        """
+        async with self._talk_lock:
+            key, oac = await self._async_get_video_credentials()
+            host = self._data[CONF_MONITOR_IP]
+            client_id = self._client.client_id
+            video = QuIIStreamClient(host, key, oac, client_id)
+            first_frame = asyncio.Event()
+
+            async def _hold_video() -> None:
+                async for _frame in video.video_frames():
+                    first_frame.set()
+
+            video_task = asyncio.create_task(_hold_video())
+            try:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        asyncio.shield(first_frame.wait()), TALK_VIDEO_WARMUP_S
+                    )
+                if video_task.done():
+                    # Surface the video error (auth, unreachable, ...).
+                    video_task.result()
+                    raise QuIIStreamError("The monitor closed the video session")
+                await QuIITalkClient(host, key, oac, client_id).play(alaw)
+            finally:
+                video_task.cancel()
+                await asyncio.gather(video_task, return_exceptions=True)
 
     async def _async_get_video_credentials(
         self, *, force_refresh: bool = False

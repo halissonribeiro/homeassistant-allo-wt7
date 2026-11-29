@@ -61,6 +61,11 @@
       "live_video": {
         "name": "Live video"
       }
+    },
+    "media_player": {
+      "door_speaker": {
+        "name": "Door speaker"
+      }
     }
   }
 }
