@@ -85,3 +85,113 @@ def test_publish_drops_oldest_when_queue_is_full() -> None:
     cam._publish(b"second")  # must evict "first", not block
     assert queue.get_nowait() == b"second"
     assert queue.empty()
+
+
+class _FakeTransport:
+    def __init__(self) -> None:
+        self.closing = False
+
+    def is_closing(self) -> bool:
+        return self.closing
+
+
+class _FakeResponse:
+    """web.StreamResponse stand-in that can simulate a vanished viewer."""
+
+    def __init__(self, *_args, fail_after: int | None = None, **_kwargs) -> None:
+        self.parts: list[bytes] = []
+        self.fail_after = fail_after
+
+    async def prepare(self, _request) -> None:
+        return None
+
+    async def write(self, data: bytes) -> None:
+        if self.fail_after is not None and len(self.parts) >= self.fail_after:
+            raise ConnectionResetError("Cannot write to closing transport")
+        self.parts.append(data)
+
+
+def _live_camera(monkeypatch, response: _FakeResponse) -> AlloWT7LiveCamera:
+    from custom_components.allo_wt7 import camera as camera_mod
+
+    cam = _camera()
+    states: list[bool] = []
+    cam.async_write_ha_state = lambda: states.append(cam.is_streaming)
+    cam.hass = object()
+    cam.entity_id = "camera.allo_wt7_live_video"
+    cam.states = states
+
+    async def _subscribe():
+        queue: asyncio.Queue = asyncio.Queue()
+        cam._subscribers.add(queue)
+        return queue
+
+    async def _unsubscribe(queue):
+        cam._subscribers.discard(queue)
+
+    cam._subscribe = _subscribe
+    cam._unsubscribe = _unsubscribe
+    monkeypatch.setattr(camera_mod.web, "StreamResponse", lambda **_kw: response)
+    return cam
+
+
+async def test_viewer_disconnect_returns_to_idle(monkeypatch) -> None:
+    response = _FakeResponse(fail_after=1)
+    cam = _live_camera(monkeypatch, response)
+    request = SimpleNamespace(transport=_FakeTransport())
+
+    task = asyncio.create_task(cam.handle_async_mjpeg_stream(request))
+    await asyncio.sleep(0)
+    assert cam.is_streaming is True
+    cam._publish(b"\xff\xd8a\xff\xd9")
+    cam._publish(b"\xff\xd8b\xff\xd9")  # write fails: viewer closed the tab
+    await asyncio.wait_for(task, timeout=1)
+
+    assert cam.is_streaming is False
+    assert cam.states == [True, False]
+    assert not cam._subscribers
+
+
+async def test_closing_transport_stops_viewer(monkeypatch) -> None:
+    cam = _live_camera(monkeypatch, _FakeResponse())
+    transport = _FakeTransport()
+    request = SimpleNamespace(transport=transport)
+
+    task = asyncio.create_task(cam.handle_async_mjpeg_stream(request))
+    await asyncio.sleep(0)
+    cam._publish(b"\xff\xd8a\xff\xd9")
+    await asyncio.sleep(0)
+    transport.closing = True
+    cam._publish(b"\xff\xd8b\xff\xd9")
+    await asyncio.wait_for(task, timeout=1)
+
+    assert cam.is_streaming is False
+
+
+async def test_stalled_source_closes_viewer(monkeypatch) -> None:
+    from custom_components.allo_wt7 import camera as camera_mod
+
+    monkeypatch.setattr(camera_mod, "FRAME_WAIT_TIMEOUT_S", 0.05)
+    cam = _live_camera(monkeypatch, _FakeResponse())
+    request = SimpleNamespace(transport=_FakeTransport())
+
+    task = asyncio.create_task(cam.handle_async_mjpeg_stream(request))
+    await asyncio.sleep(0)
+    cam._publish(b"\xff\xd8a\xff\xd9")
+    await asyncio.wait_for(task, timeout=1)  # no further frames arrive
+
+    assert cam.is_streaming is False
+
+
+async def test_stream_end_error_closes_viewer(monkeypatch) -> None:
+    cam = _live_camera(monkeypatch, _FakeResponse())
+    request = SimpleNamespace(transport=_FakeTransport())
+
+    task = asyncio.create_task(cam.handle_async_mjpeg_stream(request))
+    await asyncio.sleep(0)
+    cam._publish(b"\xff\xd8a\xff\xd9")
+    await asyncio.sleep(0)
+    cam._publish_error(HomeAssistantError("Allo wT7 video stream ended"))
+    await asyncio.wait_for(task, timeout=1)
+
+    assert cam.is_streaming is False
