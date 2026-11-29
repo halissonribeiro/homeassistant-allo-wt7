@@ -164,3 +164,36 @@ async def test_rtsp_rejects_wrong_path(socket_enabled) -> None:
     assert "404" in head
     writer.close()
     await server.stop()
+
+
+def test_client_kind() -> None:
+    from custom_components.allo_wt7.live import client_kind
+
+    assert client_kind("go2rtc/1.9.14") == "go2rtc"
+    assert client_kind("Lavf61.7.100") == "ffmpeg"
+    assert client_kind("VLC") == "rtsp"
+
+
+async def test_rtsp_close_clients_drops_go2rtc_feed(socket_enabled) -> None:
+    source = _Source()
+    hub = _hub(source)
+    server = RtspServer(hub)
+    await server.start()
+    url = server.url
+    reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+    ua = "User-Agent: go2rtc/1.9.14\r\n"
+    await _rtsp(reader, writer, 1, f"DESCRIBE {url}", ua)
+    await _rtsp(reader, writer, 2, f"SETUP {url}/trackID=0",
+                ua + "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n")
+    await _rtsp(reader, writer, 3, f"PLAY {url}/", ua + "Session: 1\r\n")
+    assert hub.live_kinds() == ["go2rtc"]
+
+    assert server.close_clients(lambda agent: agent.startswith("ffmpeg")) == 0
+    assert server.close_clients(lambda agent: agent.startswith("go2rtc")) == 1
+    for _ in range(50):
+        if hub.live_count == 0:
+            break
+        await asyncio.sleep(0.02)
+    assert hub.live_count == 0
+    writer.close()
+    await server.stop()
