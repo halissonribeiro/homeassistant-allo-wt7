@@ -261,3 +261,23 @@ async def test_webrtc_viewers_drive_state_not_go2rtc_feed(socket_enabled) -> Non
         camera_mod.Camera.async_handle_async_webrtc_offer = orig_offer
         camera_mod.Camera.close_webrtc_session = orig_close
         cam._hub._consumers.clear()
+
+
+async def test_mjpeg_viewer_is_capped(monkeypatch) -> None:
+    from custom_components.allo_wt7 import camera as camera_mod
+
+    monkeypatch.setattr(camera_mod, "MAX_MJPEG_S", 0.05)
+    cam = _live_camera(monkeypatch, _FakeResponse())
+    request = SimpleNamespace(transport=_FakeTransport())
+
+    async def feeder():
+        while True:
+            cam._publish(b"\xff\xd8a\xff\xd9")
+            await asyncio.sleep(0.01)
+
+    feed = asyncio.create_task(feeder())
+    try:
+        await asyncio.wait_for(cam.handle_async_mjpeg_stream(request), timeout=1)
+    finally:
+        feed.cancel()
+    assert cam.is_streaming is False

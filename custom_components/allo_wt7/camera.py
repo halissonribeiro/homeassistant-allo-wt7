@@ -30,6 +30,11 @@ GO2RTC_RELEASE_S = 10
 # a proxy that keeps the upstream open) must not pin the entity on
 # "streaming": give each write this long before treating the viewer as gone.
 WRITE_TIMEOUT_S = 10
+# The frontend only uses MJPEG when native streaming fails. In WebKit (Safari
+# and the macOS/iOS apps) that MJPEG connection stays open after the viewer
+# closes, so cap it: the picture freezes after this long (reopen to
+# continue) and the camera always returns to idle on its own.
+MAX_MJPEG_S = 180
 MAX_JPEG_BUFFER = 16 * 1024 * 1024
 
 
@@ -241,7 +246,11 @@ class AlloWT7LiveCamera(AlloWT7Entity, Camera):
             if not await _write_part(request, response, first_frame):
                 return response
 
+            deadline = time.monotonic() + MAX_MJPEG_S
             while True:
+                if time.monotonic() >= deadline:
+                    _LOGGER.debug("Allo wT7 MJPEG viewer reached its time limit")
+                    break
                 try:
                     item = await asyncio.wait_for(
                         queue.get(), timeout=FRAME_WAIT_TIMEOUT_S
