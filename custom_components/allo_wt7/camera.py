@@ -10,7 +10,7 @@ from aiohttp import web
 from homeassistant.components.camera import Camera, CameraEntityFeature
 from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -21,6 +21,10 @@ from .quii import QuIIStreamError
 
 _LOGGER = logging.getLogger(__name__)
 FRAME_WAIT_TIMEOUT_S = 20
+# After the last WebRTC viewer closes, give go2rtc this long to release the
+# RTSP feed on its own before dropping it (go2rtc can keep a producer open,
+# e.g. through its ffmpeg audio-transcode source).
+GO2RTC_RELEASE_S = 10
 # A viewer whose socket stops accepting data (closed tab, backgrounded app,
 # a proxy that keeps the upstream open) must not pin the entity on
 # "streaming": give each write this long before treating the viewer as gone.
@@ -63,6 +67,13 @@ class AlloWT7LiveCamera(AlloWT7Entity, Camera):
         # explicitly; Camera sets up internal state (webrtc/stream providers)
         # that Home Assistant touches when the entity is added.
         Camera.__init__(self)
+        # We override async_handle_async_webrtc_offer only to count viewer
+        # sessions, then delegate to HA's provider (go2rtc). Camera.__init__
+        # takes any override as a native WebRTC implementation, which would
+        # skip go2rtc, so undo that detection.
+        self._supports_native_async_webrtc = False
+        self._webrtc_sessions: set[str] = set()
+        self._release_handle: asyncio.TimerHandle | None = None
         self._ffmpeg_binary = ffmpeg_binary
         self._attr_unique_id = f"{self._device_key}_live_video"
         self._subscribers: set[asyncio.Queue[bytes | Exception]] = set()
@@ -90,8 +101,70 @@ class AlloWT7LiveCamera(AlloWT7Entity, Camera):
 
     @property
     def is_streaming(self) -> bool:
-        """Report streaming while a player (RTSP or MJPEG) is connected."""
-        return self._live_viewers > 0 or self._hub.live_count > 0
+        """Report streaming while someone is watching.
+
+        WebRTC (go2rtc) viewers are counted from the frontend's own sessions,
+        which end when the player closes, not from go2rtc's RTSP connection,
+        which go2rtc may keep open after the viewer left. HLS and other RTSP
+        players, and MJPEG viewers, count while connected.
+        """
+        if self._webrtc_sessions or self._live_viewers > 0:
+            return True
+        return any(kind != "go2rtc" for kind in self._hub.live_kinds())
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        """Who keeps the video open (diagnostics)."""
+        return {
+            "webrtc_viewers": len(self._webrtc_sessions),
+            "rtsp_clients": self._hub.live_kinds(),
+            "mjpeg_viewers": self._live_viewers,
+        }
+
+    async def async_handle_async_webrtc_offer(
+        self, offer_sdp: str, session_id: str, send_message
+    ) -> None:
+        """Count the WebRTC viewer, then hand the offer to HA's provider."""
+        self._webrtc_sessions.add(session_id)
+        self._cancel_release()
+        self._live_state_changed()
+        try:
+            await super().async_handle_async_webrtc_offer(
+                offer_sdp, session_id, send_message
+            )
+        except Exception:
+            self._webrtc_sessions.discard(session_id)
+            self._live_state_changed()
+            raise
+
+    @callback
+    def close_webrtc_session(self, session_id: str) -> None:
+        """The frontend closed its player: update state, release go2rtc."""
+        super().close_webrtc_session(session_id)
+        self._webrtc_sessions.discard(session_id)
+        self._live_state_changed()
+        if not self._webrtc_sessions and self.hass is not None:
+            self._cancel_release()
+            self._release_handle = self.hass.loop.call_later(
+                GO2RTC_RELEASE_S, self._release_go2rtc
+            )
+
+    def _cancel_release(self) -> None:
+        if self._release_handle is not None:
+            self._release_handle.cancel()
+            self._release_handle = None
+
+    @callback
+    def _release_go2rtc(self) -> None:
+        """Drop go2rtc's RTSP feed if no WebRTC viewer is left."""
+        self._release_handle = None
+        if self._webrtc_sessions:
+            return
+        closed = self._rtsp.close_clients(lambda agent: agent.lower().startswith("go2rtc"))
+        if closed:
+            _LOGGER.debug(
+                "Closed %d go2rtc feed(s) left open after the last viewer", closed
+            )
 
     async def stream_source(self) -> str | None:
         """Local RTSP URL that Home Assistant's stream/go2rtc consume."""
@@ -173,6 +246,7 @@ class AlloWT7LiveCamera(AlloWT7Entity, Camera):
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        self._cancel_release()
         await self._rtsp.stop()
         await self._hub.async_stop()
         await super().async_will_remove_from_hass()

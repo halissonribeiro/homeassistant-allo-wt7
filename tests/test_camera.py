@@ -207,7 +207,7 @@ async def test_native_stream_source_and_state(socket_enabled) -> None:
     assert url is not None and url.startswith("rtsp://127.0.0.1:")
     assert await cam.stream_source() == url  # started once, stable
     # A player on the RTSP feed is what makes the camera "streaming".
-    cam._hub._consumers[1] = type("C", (), {"live": True})()
+    cam._hub._consumers[1] = type("C", (), {"live": True, "kind": "ffmpeg"})()
     assert cam.is_streaming is True
     cam._hub._consumers.clear()
     assert cam.is_streaming is False
@@ -216,3 +216,48 @@ async def test_native_stream_source_and_state(socket_enabled) -> None:
 
 async def test_stream_source_needs_fingerprint() -> None:
     assert await _camera(fingerprint_configured=False).stream_source() is None
+
+
+async def test_webrtc_viewers_drive_state_not_go2rtc_feed(socket_enabled) -> None:
+    from custom_components.allo_wt7 import camera as camera_mod
+
+    cam = _camera()
+    states: list[bool] = []
+    cam.hass = SimpleNamespace(loop=asyncio.get_running_loop())
+    cam.entity_id = "camera.allo_wt7_live_video"
+    cam.async_write_ha_state = lambda: states.append(cam.is_streaming)
+    assert cam._supports_native_async_webrtc is False  # keep HA's go2rtc provider
+
+    # go2rtc's RTSP feed alone does not mean anyone is watching.
+    cam._hub._consumers[1] = type("C", (), {"live": True, "kind": "go2rtc"})()
+    assert cam.is_streaming is False
+
+    offers: list[str] = []
+
+    async def fake_offer(self, offer_sdp, session_id, send_message):
+        offers.append(session_id)
+
+    closed: list[str] = []
+    orig_offer = camera_mod.Camera.async_handle_async_webrtc_offer
+    orig_close = camera_mod.Camera.close_webrtc_session
+    camera_mod.Camera.async_handle_async_webrtc_offer = fake_offer
+    camera_mod.Camera.close_webrtc_session = lambda self, sid: closed.append(sid)
+    try:
+        await cam.async_handle_async_webrtc_offer("sdp", "s1", lambda _m: None)
+        assert offers == ["s1"] and cam.is_streaming is True
+        assert cam.extra_state_attributes["webrtc_viewers"] == 1
+
+        released: list[bool] = []
+        cam._rtsp.close_clients = lambda match: released.append(match("go2rtc/1.9.14")) or 1
+        cam.close_webrtc_session("s1")
+        assert closed == ["s1"]
+        assert cam.is_streaming is False  # idle as soon as the player closes
+        assert states[-1] is False
+        assert cam._release_handle is not None
+        cam._release_handle.cancel()
+        cam._release_go2rtc()  # what the timer runs
+        assert released == [True]  # go2rtc's lingering feed is dropped
+    finally:
+        camera_mod.Camera.async_handle_async_webrtc_offer = orig_offer
+        camera_mod.Camera.close_webrtc_session = orig_close
+        cam._hub._consumers.clear()

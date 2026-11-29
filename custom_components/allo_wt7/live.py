@@ -66,6 +66,7 @@ class _Consumer:
     on_frame: Callable[[bytes, list[bytes], int], None]
     on_end: Callable[[Exception | None], None] | None
     live: bool
+    kind: str = ""
 
 
 class VideoHub:
@@ -97,6 +98,10 @@ class VideoHub:
         """Consumers that represent someone watching (not snapshots)."""
         return sum(1 for c in self._consumers.values() if c.live)
 
+    def live_kinds(self) -> list[str]:
+        """Kinds of the live consumers (for diagnostics and state)."""
+        return [c.kind for c in self._consumers.values() if c.live]
+
     @property
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
@@ -107,11 +112,12 @@ class VideoHub:
         on_end: Callable[[Exception | None], None] | None = None,
         *,
         live: bool,
+        kind: str = "",
     ) -> int:
         """Register a consumer; start the monitor session if needed."""
         self._next_id += 1
         cid = self._next_id
-        self._consumers[cid] = _Consumer(on_frame, on_end, live)
+        self._consumers[cid] = _Consumer(on_frame, on_end, live, kind)
         if self._stop_handle is not None:
             self._stop_handle.cancel()
             self._stop_handle = None
@@ -202,6 +208,16 @@ class VideoHub:
                 self._notify_live()
 
 
+def client_kind(user_agent: str) -> str:
+    """Classify an RTSP client: go2rtc (WebRTC), HA stream (HLS) or other."""
+    agent = user_agent.lower()
+    if agent.startswith("go2rtc"):
+        return "go2rtc"
+    if agent.startswith("lavf"):
+        return "ffmpeg"
+    return "rtsp"
+
+
 def _fragment(nal: bytes):
     """Yield (rtp_payload, is_last) for one H.264 NAL (RFC 6184 FU-A)."""
     if len(nal) <= MAX_RTP_PAYLOAD:
@@ -230,6 +246,7 @@ class _RtspSession:
         self.ts0: int | None = None
         self.got_keyframe = False
         self.consumer_id: int | None = None
+        self.user_agent = ""
         self.packets = 0
         self.octets = 0
         self.last_ts = 0
@@ -312,6 +329,7 @@ class RtspServer:
         self.port: int | None = None
         self._server: asyncio.Server | None = None
         self._clients: set[asyncio.Task[None]] = set()
+        self._sessions: set[_RtspSession] = set()
 
     @property
     def url(self) -> str | None:
@@ -322,6 +340,15 @@ class RtspServer:
     async def start(self) -> None:
         self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
         self.port = self._server.sockets[0].getsockname()[1]
+
+    def close_clients(self, match: Callable[[str], bool]) -> int:
+        """Drop playing clients whose User-Agent matches; return how many."""
+        closed = 0
+        for session in tuple(self._sessions):
+            if session.consumer_id is not None and match(session.user_agent):
+                session.writer.close()
+                closed += 1
+        return closed
 
     async def stop(self) -> None:
         if self._server is not None:
@@ -390,6 +417,8 @@ class RtspServer:
                 if length := int(headers.get("content-length", "0") or 0):
                     await reader.readexactly(length)
                 cseq = headers.get("cseq", "0")
+                if "user-agent" in headers:
+                    session.user_agent = headers["user-agent"]
                 out: dict[str, str] = {}
                 body = ""
                 status = "200 OK"
@@ -426,8 +455,12 @@ class RtspServer:
                     out["Session"] = "1"
                     if session.consumer_id is None:
                         session.consumer_id = self._hub.add_consumer(
-                            session.on_frame, session.on_end, live=True
+                            session.on_frame,
+                            session.on_end,
+                            live=True,
+                            kind=client_kind(session.user_agent),
                         )
+                        self._sessions.add(session)
                         sender = asyncio.create_task(self._send_loop(session))
                 elif method == "GET_PARAMETER":
                     out["Session"] = "1"
@@ -441,6 +474,7 @@ class RtspServer:
         except (asyncio.IncompleteReadError, ConnectionError, asyncio.LimitOverrunError):
             pass
         finally:
+            self._sessions.discard(session)
             if session.consumer_id is not None:
                 self._hub.remove_consumer(session.consumer_id)
                 session.consumer_id = None
