@@ -20,6 +20,10 @@ from .quii import QuIIStreamError
 
 _LOGGER = logging.getLogger(__name__)
 FRAME_WAIT_TIMEOUT_S = 20
+# A viewer whose socket stops accepting data (closed tab, backgrounded app,
+# a proxy that keeps the upstream open) must not pin the entity on
+# "streaming": give each write this long before treating the viewer as gone.
+WRITE_TIMEOUT_S = 10
 MAX_JPEG_BUFFER = 16 * 1024 * 1024
 
 
@@ -90,11 +94,11 @@ class AlloWT7LiveCamera(AlloWT7Entity, Camera):
 
     async def handle_async_mjpeg_stream(
         self, request: web.Request
-    ) -> web.StreamResponse:
+    ) -> web.StreamResponse | None:
         """Serve the live feed through Home Assistant's camera proxy endpoint."""
         queue = await self._subscribe()
-        self._live_viewers += 1
-        self.async_write_ha_state()
+        self._set_live_viewers(self._live_viewers + 1)
+        response: web.StreamResponse | None = None
         try:
             first_frame = await self._next_frame(queue)
             response = web.StreamResponse(
@@ -105,18 +109,31 @@ class AlloWT7LiveCamera(AlloWT7Entity, Camera):
                 }
             )
             await response.prepare(request)
-            await response.write(_mjpeg_part(first_frame))
+            if not await _write_part(request, response, first_frame):
+                return response
 
             while True:
-                item = await queue.get()
+                try:
+                    item = await asyncio.wait_for(
+                        queue.get(), timeout=FRAME_WAIT_TIMEOUT_S
+                    )
+                except TimeoutError:
+                    _LOGGER.debug("Allo wT7 live video stalled; closing viewer")
+                    break
                 if isinstance(item, Exception):
                     break
-                await response.write(_mjpeg_part(item))
+                if not await _write_part(request, response, item):
+                    break
         finally:
-            self._live_viewers -= 1
-            self.async_write_ha_state()
+            self._set_live_viewers(self._live_viewers - 1)
             await self._unsubscribe(queue)
         return response
+
+    def _set_live_viewers(self, count: int) -> None:
+        """Update the live-viewer count and publish the streaming/idle state."""
+        self._live_viewers = max(0, count)
+        if self.hass is not None and self.entity_id:
+            self.async_write_ha_state()
 
     async def async_will_remove_from_hass(self) -> None:
         """Stop the shared decoder when this config entry unloads."""
@@ -225,6 +242,9 @@ class AlloWT7LiveCamera(AlloWT7Entity, Camera):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             await read_task
+            # The monitor ended the stream cleanly: wake viewers so they close
+            # (and the entity returns to idle) instead of waiting forever.
+            self._publish_error(HomeAssistantError("Allo wT7 video stream ended"))
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001 - forward a safe message to viewers
@@ -295,6 +315,26 @@ class AlloWT7LiveCamera(AlloWT7Entity, Camera):
                 queue.put_nowait(item)
             except asyncio.QueueFull:
                 pass
+
+
+def _client_gone(request: web.Request) -> bool:
+    transport = request.transport
+    return transport is None or transport.is_closing()
+
+
+async def _write_part(
+    request: web.Request, response: web.StreamResponse, frame: bytes
+) -> bool:
+    """Write one MJPEG part; return False once the viewer has gone away."""
+    if _client_gone(request):
+        return False
+    try:
+        await asyncio.wait_for(
+            response.write(_mjpeg_part(frame)), timeout=WRITE_TIMEOUT_S
+        )
+    except (ConnectionError, TimeoutError, RuntimeError):
+        return False
+    return True
 
 
 def _mjpeg_part(frame: bytes) -> bytes:
