@@ -1,0 +1,91 @@
+blueprint:
+  name: Allo wT7 - resposta automática se ninguém atender
+  description: >
+    Quando a campainha do Allo wT7 tocar e ninguém atender dentro do tempo
+    escolhido, fala uma mensagem (TTS) no alto-falante da porta.
+    "Atender" aqui é qualquer mudança nas entidades escolhidas em
+    "Considerar atendido quando" (por exemplo os botões de abrir porta do
+    wT7, ou um sensor de presença), dentro do tempo de espera.
+  domain: automation
+  source_url: https://github.com/halissonribeiro/homeassistant-allo-wt7/blob/main/blueprints/automation/allo_wt7/resposta_ausente.yaml
+  input:
+    doorbell:
+      name: Campainha
+      description: Entidade de evento da campainha do Allo wT7.
+      selector:
+        entity:
+          filter:
+            - integration: allo_wt7
+              domain: event
+    speaker:
+      name: Alto-falante da porta
+      selector:
+        entity:
+          filter:
+            - integration: allo_wt7
+              domain: media_player
+    tts_engine:
+      name: Serviço de voz (TTS)
+      selector:
+        entity:
+          filter:
+            - domain: tts
+    message:
+      name: Mensagem
+      default: "Olá! No momento não podemos atender. Por favor, deixe sua encomenda ou volte mais tarde."
+      selector:
+        text:
+          multiline: true
+    wait_time:
+      name: Tempo de espera
+      default:
+        minutes: 2
+      selector:
+        duration:
+    answered_entities:
+      name: Considerar atendido quando
+      description: >
+        Se qualquer uma destas entidades mudar de estado durante a espera, a
+        mensagem não é falada (ex.: botões de abrir porta).
+      default: []
+      selector:
+        entity:
+          multiple: true
+
+mode: single
+max_exceeded: silent
+
+triggers:
+  - trigger: state
+    entity_id: !input doorbell
+
+conditions:
+  - condition: template
+    value_template: >
+      {{ trigger.from_state is not none
+         and trigger.from_state.state != 'unavailable'
+         and trigger.to_state.state not in ['unavailable', 'unknown'] }}
+
+variables:
+  answered_entities: !input answered_entities
+
+actions:
+  - if:
+      - condition: template
+        value_template: "{{ answered_entities | length > 0 }}"
+    then:
+      - wait_for_trigger:
+          - trigger: state
+            entity_id: !input answered_entities
+        timeout: !input wait_time
+        continue_on_timeout: true
+      - condition: template
+        value_template: "{{ wait.trigger is none }}"
+    else:
+      - delay: !input wait_time
+  - action: tts.speak
+    target:
+      entity_id: !input tts_engine
+    data:
+      media_player_entity_id: !input speaker
+      message: !input message

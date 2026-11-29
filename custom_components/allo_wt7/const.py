@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 DOMAIN = "allo_wt7"
-PLATFORMS = ["binary_sensor", "button", "camera", "event"]
+PLATFORMS = ["binary_sensor", "button", "camera", "event", "media_player"]
 
 MANUFACTURER = "Intelbras"
 MODEL = "Allo wT7"

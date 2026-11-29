@@ -61,6 +61,11 @@
       "live_video": {
         "name": "Vídeo ao vivo"
       }
+    },
+    "media_player": {
+      "door_speaker": {
+        "name": "Alto-falante da porta"
+      }
     }
   }
 }
