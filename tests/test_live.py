@@ -197,3 +197,47 @@ async def test_rtsp_close_clients_drops_go2rtc_feed(socket_enabled) -> None:
     assert hub.live_count == 0
     writer.close()
     await server.stop()
+
+
+async def test_rtsp_answers_fast_and_keeps_alive_while_monitor_starts(
+    socket_enabled, monkeypatch
+) -> None:
+    from custom_components.allo_wt7 import live
+
+    monkeypatch.setattr(live, "DESCRIBE_WAIT_S", 0.05)
+    monkeypatch.setattr(live, "KEEPALIVE_S", 0.05)
+
+    async def slow_frames():
+        await asyncio.sleep(0.5)  # key fetch + login + first keyframe
+        while True:
+            yield _annexb(SPS, PPS, IDR)
+            await asyncio.sleep(0.01)
+
+    params: list[tuple[bytes, bytes]] = []
+    hub = VideoHub(slow_frames, asyncio.create_task, linger=0.05,
+                   on_params=lambda s, p: params.append((s, p)))
+    server = RtspServer(hub)
+    await server.start()
+    url = server.url
+    reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+    head, sdp = await asyncio.wait_for(_rtsp(reader, writer, 1, f"DESCRIBE {url}"), 0.3)
+    assert "200 OK" in head and b"sprop-parameter-sets" not in sdp
+    await _rtsp(reader, writer, 2, f"SETUP {url}/trackID=0",
+                "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n")
+    await _rtsp(reader, writer, 3, f"PLAY {url}/", "Session: 1\r\n")
+    magic = await asyncio.wait_for(reader.readexactly(4), 0.3)
+    assert magic[:1] == b"$" and magic[1] == 1  # RTCP keepalive before video
+    for _ in range(100):
+        if params:
+            break
+        await asyncio.sleep(0.02)
+    assert params == [(SPS, PPS)]  # learned and reported for the cache
+
+    # A later player gets the full SDP immediately.
+    reader2, writer2 = await asyncio.open_connection("127.0.0.1", server.port)
+    head, sdp = await asyncio.wait_for(_rtsp(reader2, writer2, 1, f"DESCRIBE {url}"), 0.3)
+    assert base64.b64encode(SPS) in sdp
+    writer.close()
+    writer2.close()
+    await server.stop()
+    await hub.async_stop()

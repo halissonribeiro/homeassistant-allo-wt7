@@ -28,6 +28,13 @@ _LOGGER = logging.getLogger(__name__)
 MAX_RTP_PAYLOAD = 1400
 PT_VIDEO = 96
 READY_TIMEOUT_S = 20
+# Home Assistant's stream worker (and go2rtc) give up on an RTSP source that
+# is silent for ~5 s. The monitor needs longer than that to hand out the
+# stream key, log in and send the first keyframe, so DESCRIBE answers within
+# this budget (with cached or in-band parameters) and an RTCP keepalive is
+# sent every second until the first video arrives.
+DESCRIBE_WAIT_S = 2.5
+KEEPALIVE_S = 1.0
 SESSION_QUEUE_PACKETS = 2000
 # Keep the monitor session briefly after the last consumer leaves, so a
 # player that reconnects (HLS restart, codec probe then play) reuses it.
@@ -79,11 +86,14 @@ class VideoHub:
         on_live_change: Callable[[], None] | None = None,
         *,
         linger: float = LINGER_S,
+        on_params: Callable[[bytes, bytes], None] | None = None,
     ) -> None:
         self._frames = frames
         self._create_task = create_task
         self._on_live_change = on_live_change
         self._linger = linger
+        self._on_params = on_params
+        self._reported: tuple[bytes, bytes] | None = None
         self._consumers: dict[int, _Consumer] = {}
         self._next_id = 0
         self._task: asyncio.Task[None] | None = None
@@ -122,8 +132,8 @@ class VideoHub:
             self._stop_handle.cancel()
             self._stop_handle = None
         if not self.running:
-            self.sps = self.pps = None
-            self._ready = asyncio.Event()
+            # SPS/PPS are kept from earlier sessions (they don't change for a
+            # device), so a new player gets its SDP without waiting.
             self._task = self._create_task(self._run())
         if live:
             self._notify_live()
@@ -144,6 +154,16 @@ class VideoHub:
         self._stop_handle = None
         if not self._consumers and self._task is not None:
             self._task.cancel()
+
+    def set_params(self, sps: bytes, pps: bytes) -> None:
+        """Seed SPS/PPS cached from an earlier run."""
+        self.sps, self.pps = sps, pps
+        self._reported = (sps, pps)
+        self._ready.set()
+
+    @property
+    def has_params(self) -> bool:
+        return bool(self.sps and self.pps)
 
     async def wait_ready(self, timeout: float = READY_TIMEOUT_S) -> bool:
         """Wait until SPS/PPS are known (needed for the RTSP SDP)."""
@@ -178,8 +198,12 @@ class VideoHub:
                         self.sps = nal
                     elif nal_type == NAL_PPS:
                         self.pps = nal
-                if self.sps and self.pps and not self._ready.is_set():
+                if self.sps and self.pps:
                     self._ready.set()
+                    if (self.sps, self.pps) != self._reported:
+                        self._reported = (self.sps, self.pps)
+                        if self._on_params is not None:
+                            self._on_params(self.sps, self.pps)
                 ts_ms = int(time.monotonic() * 1000)
                 for consumer in tuple(self._consumers.values()):
                     try:
@@ -370,6 +394,15 @@ class RtspServer:
         sps = self._hub.sps or b""
         pps = self._hub.pps or b""
         b64 = lambda data: base64.b64encode(data).decode()  # noqa: E731
+        if sps and pps:
+            fmtp = (
+                f"a=fmtp:{PT_VIDEO} packetization-mode=1; "
+                f"profile-level-id={sps[1:4].hex()}; "
+                f"sprop-parameter-sets={b64(sps)},{b64(pps)}"
+            )
+        else:
+            # Parameters not known yet: the decoder takes them in-band.
+            fmtp = f"a=fmtp:{PT_VIDEO} packetization-mode=1"
         return (
             "\r\n".join(
                 [
@@ -380,9 +413,7 @@ class RtspServer:
                     "t=0 0",
                     f"m=video 0 RTP/AVP {PT_VIDEO}",
                     f"a=rtpmap:{PT_VIDEO} H264/90000",
-                    f"a=fmtp:{PT_VIDEO} packetization-mode=1; "
-                    f"profile-level-id={sps[1:4].hex()}; "
-                    f"sprop-parameter-sets={b64(sps)},{b64(pps)}",
+                    fmtp,
                     "a=control:trackID=0",
                 ]
             )
@@ -428,22 +459,18 @@ class RtspServer:
                 elif method == "OPTIONS":
                     out["Public"] = "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER"
                 elif method == "DESCRIBE":
-                    # Start the monitor session (as a non-live consumer) just
-                    # long enough to learn SPS/PPS for the SDP.
+                    # Start warming the monitor session now (as a non-live
+                    # consumer that lingers briefly) so PLAY finds it running,
+                    # but answer quickly: clients time out after ~5 s.
                     probe = self._hub.add_consumer(lambda *_: None, live=False)
                     try:
-                        ready = await self._hub.wait_ready()
+                        if not self._hub.has_params:
+                            await self._hub.wait_ready(DESCRIBE_WAIT_S)
                     finally:
                         self._hub.remove_consumer(probe)
-                    if ready:
-                        body = self._sdp()
-                        out["Content-Type"] = "application/sdp"
-                        out["Content-Base"] = url.rstrip("/") + "/"
-                    else:
-                        status = "503 Service Unavailable"
-                        _LOGGER.warning(
-                            "Allo wT7 video not ready: %s", self._hub.last_error
-                        )
+                    body = self._sdp()
+                    out["Content-Type"] = "application/sdp"
+                    out["Content-Base"] = url.rstrip("/") + "/"
                 elif method == "SETUP":
                     transport = headers.get("transport", "")
                     if "interleaved" not in transport and "TCP" not in transport.upper():
@@ -503,7 +530,21 @@ class RtspServer:
     async def _send_loop(session: _RtspSession) -> None:
         try:
             while True:
-                packet = await session.queue.get()
+                if session.ts0 is None:
+                    # No video yet (monitor still connecting): keep the
+                    # client's read timeout from firing with RTCP reports.
+                    try:
+                        packet = await asyncio.wait_for(
+                            session.queue.get(), KEEPALIVE_S
+                        )
+                    except TimeoutError:
+                        session.last_sr = 0.0
+                        for report in session._sender_report():
+                            session.writer.write(report)
+                        await session.writer.drain()
+                        continue
+                else:
+                    packet = await session.queue.get()
                 if packet is None:
                     session.writer.close()
                     return
